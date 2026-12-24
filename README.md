@@ -12,7 +12,7 @@ Testado com Godot 4.8 stable: conexão, `project_info` e `list_files`. As demais
 
 ## Instalação
 
-1. Copie a pasta `addons/claude_mcp` para dentro de `addons/` no seu projeto.
+1. Baixe o [godot_claude_mcp.zip](godot_claude_mcp.zip) e, no Godot, use **AssetLib → Importar**. Confira se o destino é `res://addons/claude_mcp/`.
 2. Ative em **Projeto → Configurações do Projeto → Plugins → Claude MCP**.
 3. Na aba **Saída**, copie o caminho secreto (`/mcp/...`).
 4. No Termux:
@@ -45,3 +45,7 @@ cloudflared tunnel --url http://127.0.0.1:8765
 - Feche o túnel (CTRL + C) quando terminar.
 - Para gerar um novo segredo, mude o nome em `TOKEN_FILE` no `plugin.gd` e reative o plugin.
 - O endereço gratuito do túnel muda a cada reinício. Atualize o conector quando isso acontecer.
+
+## Licença
+
+[MIT](LICENSE)
