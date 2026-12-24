@@ -1,50 +1,36 @@
 # godot-android-mcp
 
-Plugin para o editor Godot no Android que funciona como servidor MCP, para o Claude ler, criar e rodar arquivos do seu projeto pelo próprio celular.
+Plugin para o editor Godot no Android que permite ao Claude ler, criar e rodar arquivos do seu projeto.
 
-Testado com Godot 4.8 stable: conexão, `project_info` e `list_files`. As demais ferramentas ainda não foram testadas.
+A versão 0.2 usa um intermediário gratuito na Cloudflare: o endereço é fixo e o Termux não é necessário. **Ainda não foi testada no Godot nem na Cloudflare.** A versão 0.1 (com Termux) está no histórico do repositório.
 
-## Requisitos
+## 1. Publicar o intermediário (uma vez)
 
-- Godot Editor para Android
-- Termux (do F-Droid)
-- Conta no claude.ai com conectores personalizados
+Crie uma conta gratuita na Cloudflare e toque no botão:
 
-## Instalação
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/LoboVIII/godot-android-mcp/tree/main/worker)
 
-1. Baixe o [godot_claude_mcp.zip](godot_claude_mcp.zip) e, no Godot, use **AssetLib → Importar**. Confira se o destino é `res://addons/claude_mcp/`.
-2. Ative em **Projeto → Configurações do Projeto → Plugins → Claude MCP**.
-3. Na aba **Saída**, copie o caminho secreto (`/mcp/...`).
-4. No Termux:
+Ao terminar, copie o endereço `https://....workers.dev`.
 
-```
-pkg update
-pkg install cloudflared
-termux-wake-lock
-cloudflared tunnel --url http://127.0.0.1:8765
-```
+## 2. Instalar o plugin (em cada projeto)
 
-5. No claude.ai, adicione um conector personalizado com o endereço `https://....trycloudflare.com` seguido do caminho secreto. Deixe o OAuth vazio.
-6. Mantenha o Godot visível (tela dividida) ao usar. O Android pode pausá-lo em segundo plano.
+1. Baixe o [godot_claude_mcp.zip](godot_claude_mcp.zip) e use **AssetLib → Importar**. O destino deve ser `res://addons/claude_mcp/`.
+2. Ative em **Projeto → Configurações do Projeto → Plugins**.
 
-## Ferramentas
+## 3. Configurar (uma vez)
 
-| Ferramenta | O que faz |
-|---|---|
-| `project_info` | Nome, versão do Godot e cena principal |
-| `list_files` | Lista arquivos em `res://` |
-| `read_file` | Lê um arquivo de texto |
-| `write_file` | Cria ou substitui um arquivo (guarda `.bak`) |
-| `open_scene` | Abre uma cena |
-| `run_project` | Roda a cena principal |
-| `stop_project` | Para o jogo |
+1. Em **Projeto → Ferramentas → Claude MCP**, cole o endereço do Worker e toque em **Conectar**.
+2. Espere aparecer "Claude MCP: conectado." na aba **Saída**.
+3. Abra o menu de novo e toque em **Copiar endereco do conector**.
+4. No claude.ai, adicione um conector personalizado com esse endereço, sem OAuth.
+
+Em projetos novos, basta o passo 2. Para usar, deixe o Godot visível (tela dividida).
 
 ## Segurança
 
-- Quem tiver o endereço completo pode ler e alterar o projeto, inclusive gravando código que o editor executa. **Nunca publique** o endereço nem o caminho secreto.
-- Feche o túnel (CTRL + C) quando terminar.
-- Para gerar um novo segredo, mude o nome em `TOKEN_FILE` no `plugin.gd` e reative o plugin.
-- O endereço gratuito do túnel muda a cada reinício. Atualize o conector quando isso acontecer.
+- O endereço do conector é uma senha: quem o tiver pode alterar o projeto e gravar código que o editor executa. Não publique nem mande captura.
+- O primeiro Godot que conectar registra o segredo no Worker. Conecte logo após publicar.
+- Para redefinir (app reinstalado ou segredo vazado): mude `INSTANCE` no `wrangler.jsonc` do repositório que a Cloudflare criou na sua conta, apague `claude_mcp.cfg` nos dados do editor se o segredo vazou, e atualize o conector.
 
 ## Licença
 

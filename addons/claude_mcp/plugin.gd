@@ -1,215 +1,171 @@
 @tool
 extends EditorPlugin
 
-const PORT := 8765
-const MAX_REQUEST := 2 * 1024 * 1024
 const MAX_READ := 200 * 1024
-const TOKEN_FILE := "user://claude_mcp_token.txt"
+const BUFFER := 4 * 1024 * 1024
+const MENU := "Claude MCP"
 
-var server := TCPServer.new()
-var clients: Array = []
+var socket: WebSocketPeer
+var relay_url := ""
 var token := ""
+var retry_at := 0
+var ping_at := 0
+var was_open := false
+var dialog: ConfirmationDialog
+var url_field: LineEdit
 
 
 func _enter_tree() -> void:
-	token = _load_token()
-	var err := server.listen(PORT, "127.0.0.1")
-	if err != OK:
-		push_error("Claude MCP: nao abriu a porta %d (erro %d)" % [PORT, err])
-		return
-	print("Claude MCP ativo na porta %d" % PORT)
-	print("Caminho secreto (nao compartilhe): /mcp/%s" % token)
+	_load_config()
+	_build_dialog()
+	add_tool_menu_item(MENU, _show_dialog)
 	set_process(true)
+	if relay_url.is_empty():
+		_show_dialog.call_deferred()
 
 
 func _exit_tree() -> void:
-	for c in clients:
-		c.peer.disconnect_from_host()
-	clients.clear()
-	server.stop()
+	remove_tool_menu_item(MENU)
+	if socket:
+		socket.close()
+	if dialog:
+		dialog.queue_free()
 
 
-func _load_token() -> String:
-	if FileAccess.file_exists(TOKEN_FILE):
-		var saved := FileAccess.get_file_as_string(TOKEN_FILE).strip_edges()
-		if saved.length() == 48:
-			return saved
-	var fresh := Crypto.new().generate_random_bytes(24).hex_encode()
-	var f := FileAccess.open(TOKEN_FILE, FileAccess.WRITE)
-	if f:
-		f.store_string(fresh)
-	return fresh
+# ---------- Configuracao (vale para todos os projetos) ----------
+
+func _config_path() -> String:
+	return EditorInterface.get_editor_paths().get_config_dir().path_join("claude_mcp.cfg")
 
 
-# ---------- HTTP ----------
+func _load_config() -> void:
+	var cfg := ConfigFile.new()
+	cfg.load(_config_path())
+	relay_url = cfg.get_value("mcp", "url", "")
+	token = cfg.get_value("mcp", "token", "")
+	if token.length() != 48:
+		token = Crypto.new().generate_random_bytes(24).hex_encode()
+		_save_config()
+
+
+func _save_config() -> void:
+	var cfg := ConfigFile.new()
+	cfg.set_value("mcp", "url", relay_url)
+	cfg.set_value("mcp", "token", token)
+	if cfg.save(_config_path()) != OK:
+		push_error("Claude MCP: nao foi possivel salvar a configuracao.")
+
+
+func _build_dialog() -> void:
+	dialog = ConfirmationDialog.new()
+	dialog.title = MENU
+	dialog.ok_button_text = "Conectar"
+	var box := VBoxContainer.new()
+	var label := Label.new()
+	label.text = "Endereco do Worker (https://....workers.dev)"
+	box.add_child(label)
+	url_field = LineEdit.new()
+	url_field.custom_minimum_size.x = 420
+	box.add_child(url_field)
+	var copy := Button.new()
+	copy.text = "Copiar endereco do conector"
+	copy.pressed.connect(_copy_connector_url)
+	box.add_child(copy)
+	dialog.add_child(box)
+	dialog.confirmed.connect(_apply_url)
+	EditorInterface.get_base_control().add_child(dialog)
+
+
+func _show_dialog() -> void:
+	url_field.text = relay_url
+	dialog.popup_centered()
+
+
+func _clean_url(text: String) -> String:
+	var url := text.strip_edges().trim_suffix("/")
+	if url.is_empty():
+		return ""
+	if not url.contains("://"):
+		url = "https://" + url
+	if not url.begins_with("https://"):
+		push_error("Claude MCP: use um endereco https://")
+		return ""
+	return url
+
+
+func _apply_url() -> void:
+	relay_url = _clean_url(url_field.text)
+	_save_config()
+	if socket:
+		socket.close()
+	socket = null
+	was_open = false
+	retry_at = 0
+
+
+func _copy_connector_url() -> void:
+	var url := _clean_url(url_field.text)
+	if url.is_empty():
+		push_warning("Claude MCP: preencha o endereco do Worker primeiro.")
+		return
+	DisplayServer.clipboard_set(url + "/mcp/" + token)
+	print("Claude MCP: endereco do conector copiado. Nao compartilhe.")
+
+
+# ---------- Conexao ----------
 
 func _process(_delta: float) -> void:
-	while server.is_connection_available():
-		clients.append({
-			"peer": server.take_connection(),
-			"data": PackedByteArray(),
-			"start": Time.get_ticks_msec(),
-		})
+	if relay_url.is_empty():
+		return
+	var now := Time.get_ticks_msec()
+	if socket == null:
+		if now >= retry_at:
+			_connect()
+		return
 
-	for c in clients.duplicate():
-		var peer: StreamPeerTCP = c.peer
-		peer.poll()
-		if peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
-			clients.erase(c)
-			continue
-		var n := peer.get_available_bytes()
-		if n > 0:
-			var chunk: Array = peer.get_partial_data(n)
-			if chunk[0] == OK:
-				c.data.append_array(chunk[1])
-		var done := _try_handle(peer, c.data)
-		var expired: bool = Time.get_ticks_msec() - c.start > 30000
-		if done or expired or c.data.size() > MAX_REQUEST:
-			peer.disconnect_from_host()
-			clients.erase(c)
-
-
-func _header_end(data: PackedByteArray) -> int:
-	for i in range(0, data.size() - 3):
-		if data[i] == 13 and data[i + 1] == 10 and data[i + 2] == 13 and data[i + 3] == 10:
-			return i
-	return -1
+	socket.poll()
+	match socket.get_ready_state():
+		WebSocketPeer.STATE_OPEN:
+			if not was_open:
+				was_open = true
+				print("Claude MCP: conectado.")
+			if now >= ping_at:
+				socket.send_text("ping")
+				ping_at = now + 30000
+			while socket.get_available_packet_count() > 0:
+				_handle(socket.get_packet().get_string_from_utf8())
+		WebSocketPeer.STATE_CLOSED:
+			if was_open:
+				print("Claude MCP: desconectado, tentando de novo.")
+			was_open = false
+			socket = null
+			retry_at = now + 5000
 
 
-# Retorna true quando a requisicao ja foi respondida.
-func _try_handle(peer: StreamPeerTCP, data: PackedByteArray) -> bool:
-	var end := _header_end(data)
-	if end < 0:
-		return false
-
-	var lines := data.slice(0, end).get_string_from_ascii().split("\r\n")
-	var request := lines[0].split(" ")
-	if request.size() < 2:
-		_send(peer, "400 Bad Request")
-		return true
-
-	if request[1] != "/mcp/" + token:
-		_send(peer, "404 Not Found")
-		return true
-	if request[0] != "POST":
-		_send(peer, "405 Method Not Allowed")
-		return true
-
-	var length := -1
-	var chunked := false
-	for line in lines:
-		var lower := line.to_lower()
-		if lower.begins_with("content-length:"):
-			length = lower.get_slice(":", 1).strip_edges().to_int()
-		elif lower.begins_with("transfer-encoding:") and lower.contains("chunked"):
-			chunked = true
-
-	var body := data.slice(end + 4)
-	if chunked:
-		var decoded = _decode_chunked(body)
-		if decoded == null:
-			return false
-		body = decoded
-	else:
-		if length < 0:
-			_send(peer, "411 Length Required")
-			return true
-		if body.size() < length:
-			return false
-		body = body.slice(0, length)
-
-	var msg = JSON.parse_string(body.get_string_from_utf8())
-	if typeof(msg) != TYPE_DICTIONARY:
-		_send(peer, "400 Bad Request")
-		return true
-
-	if not msg.has("id"):
-		_send(peer, "202 Accepted")
-		return true
-
-	_send(peer, "200 OK", JSON.stringify(_rpc(msg)))
-	return true
+func _connect() -> void:
+	socket = WebSocketPeer.new()
+	socket.inbound_buffer_size = BUFFER
+	socket.outbound_buffer_size = BUFFER
+	var url := "wss://" + relay_url.trim_prefix("https://") + "/godot/" + token
+	if socket.connect_to_url(url) != OK:
+		socket = null
+		retry_at = Time.get_ticks_msec() + 5000
 
 
-# null = corpo ainda incompleto.
-func _decode_chunked(raw: PackedByteArray) -> Variant:
-	var out := PackedByteArray()
-	var pos := 0
-	while true:
-		var eol := pos
-		while eol + 1 < raw.size() and not (raw[eol] == 13 and raw[eol + 1] == 10):
-			eol += 1
-		if eol + 1 >= raw.size():
-			return null
-		var size := raw.slice(pos, eol).get_string_from_ascii().get_slice(";", 0).strip_edges().hex_to_int()
-		if size <= 0:
-			return out
-		pos = eol + 2
-		if pos + size + 2 > raw.size():
-			return null
-		out.append_array(raw.slice(pos, pos + size))
-		pos += size + 2
-	return null
+func _handle(raw: String) -> void:
+	if raw == "pong":
+		return
+	var msg = JSON.parse_string(raw)
+	if typeof(msg) != TYPE_DICTIONARY or not msg.has("id"):
+		return
+	var args = msg.get("args", {})
+	if typeof(args) != TYPE_DICTIONARY:
+		args = {}
+	var result := _call(str(msg.get("name", "")), args)
+	socket.send_text(JSON.stringify({"id": msg.id, "text": result.text, "error": result.error}))
 
 
-func _send(peer: StreamPeerTCP, status: String, body: String = "") -> void:
-	var bytes := body.to_utf8_buffer()
-	var head := "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % [status, bytes.size()]
-	var out := head.to_ascii_buffer()
-	out.append_array(bytes)
-	peer.put_data(out)
-
-
-# ---------- MCP ----------
-
-func _rpc(msg: Dictionary) -> Dictionary:
-	var reply := {"jsonrpc": "2.0", "id": msg.id}
-	if typeof(msg.id) == TYPE_FLOAT:
-		reply.id = int(msg.id)
-	var params: Dictionary = msg.get("params", {})
-
-	match msg.get("method", ""):
-		"initialize":
-			reply.result = {
-				"protocolVersion": params.get("protocolVersion", "2025-06-18"),
-				"capabilities": {"tools": {}},
-				"serverInfo": {"name": "godot-android", "version": "0.1"},
-			}
-		"ping":
-			reply.result = {}
-		"tools/list":
-			reply.result = {"tools": _tools()}
-		"tools/call":
-			var result := _call(params.get("name", ""), params.get("arguments", {}))
-			reply.result = {
-				"content": [{"type": "text", "text": result.text}],
-				"isError": result.error,
-			}
-		_:
-			reply.error = {"code": -32601, "message": "Metodo desconhecido"}
-	return reply
-
-
-func _tool(tool_name: String, description: String, props: Dictionary = {}, required: Array = []) -> Dictionary:
-	return {
-		"name": tool_name,
-		"description": description,
-		"inputSchema": {"type": "object", "properties": props, "required": required},
-	}
-
-
-func _tools() -> Array:
-	var text := {"type": "string"}
-	return [
-		_tool("project_info", "Nome do projeto, versao do Godot e cena principal."),
-		_tool("list_files", "Lista arquivos de uma pasta res://, incluindo subpastas.", {"path": text}),
-		_tool("read_file", "Le um arquivo de texto do projeto.", {"path": text}, ["path"]),
-		_tool("write_file", "Cria ou substitui um arquivo de texto (.gd, .tscn etc.). Guarda copia .bak do anterior.", {"path": text, "content": text}, ["path", "content"]),
-		_tool("open_scene", "Abre uma cena no editor.", {"path": text}, ["path"]),
-		_tool("run_project", "Roda a cena principal."),
-		_tool("stop_project", "Para o jogo em execucao."),
-	]
-
+# ---------- Ferramentas ----------
 
 func _ok(text: String) -> Dictionary:
 	return {"text": text, "error": false}

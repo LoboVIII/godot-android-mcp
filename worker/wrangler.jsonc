@@ -1,0 +1,11 @@
+{
+  "name": "godot-mcp-relay",
+  "main": "src/index.js",
+  "compatibility_date": "2026-09-01",
+  "durable_objects": {
+    "bindings": [{ "name": "RELAY", "class_name": "Relay" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Relay"] }],
+  // Para esquecer o segredo registrado, mude o numero e publique de novo.
+  "vars": { "INSTANCE": "1" }
+}
